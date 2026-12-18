@@ -10,6 +10,7 @@
             <Package name="com.iotmining.services.dms.model"/>
             <Package name="com.iotmining.services.dms.dto"/>
             <Package name="com.iotmining.services.dms.dto.bulk"/>
+            <Package name="com.iotmining.services.dms.dto.camera"/>
         </Or>
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
     </Match>
@@ -30,6 +31,18 @@
     <Match>
         <Bug pattern="EI_EXPOSE_REP2"/>
         <Package name="com.iotmining.services.dms.configuration"/>
+    </Match>
+
+    <!-- Keeps Spring's shared ObjectMapper, like the classes above -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+        <Class name="com.iotmining.services.dms.security.ServiceTokenFilter"/>
+    </Match>
+
+    <!-- Hands the managed mapping to the caller in the same transaction, on purpose -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP"/>
+        <Class name="com.iotmining.services.dms.services.DeviceIdentityService$Claim"/>
     </Match>
 
     <!-- DDL generator is a dev-only utility, not production code -->

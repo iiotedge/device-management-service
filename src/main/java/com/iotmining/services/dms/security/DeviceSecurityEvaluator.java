@@ -1,5 +1,6 @@
 package com.iotmining.services.dms.security;
 
+import com.iotmining.services.dms.exceptions.DeviceNotFoundException;
 import com.iotmining.services.dms.model.Device;
 import com.iotmining.services.dms.repository.DeviceRepository;
 import io.jsonwebtoken.Claims;
@@ -7,6 +8,9 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Component;
+
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.UUID;
 
 @Component("deviceSecurity")
@@ -50,6 +54,54 @@ public class DeviceSecurityEvaluator {
 
         log.warn("Security Alert: Access denied for user {} to device {}", userIdStr, deviceId);
         return false;
+    }
+
+    /** Reading: the rule of {@link #canAccessDevice}, but a refused device is reported as missing. */
+    public boolean requireReadable(Authentication authentication, UUID deviceId) {
+        if (!canAccessDevice(authentication, deviceId)) {
+            throw new DeviceNotFoundException();
+        }
+        return true;
+    }
+
+    /**
+     * Changing: only the owning tenant or a super admin. Users a device is shared
+     * with, and everybody else for a public device, can read it but not change it.
+     */
+    public boolean requireOwner(Authentication authentication, UUID deviceId) {
+        Caller caller = Caller.of(authentication);
+        if (deviceRepository.findById(deviceId).filter(caller::owns).isEmpty()) {
+            log.warn("Change refused for user {} on device {}", caller.userId(), deviceId);
+            throw new DeviceNotFoundException();
+        }
+        return true;
+    }
+
+    /** Creating: saving a device with the id of an existing one changes that one, so it needs its owner. */
+    public boolean requireNewOrOwned(Authentication authentication, UUID deviceId) {
+        return deviceId == null || !deviceRepository.existsById(deviceId) || requireOwner(authentication, deviceId);
+    }
+
+    /**
+     * The tenants and users that {@link #canAccessDevice} lets read the device by
+     * rules 1 to 3. A public device is readable by everybody, which is no list.
+     */
+    public static Set<UUID> readerIds(Device device) {
+        Set<UUID> ids = new LinkedHashSet<>();
+        ids.add(device.getTenantId());
+        if (device.getCustomer() != null && device.getCustomer().getId() != null) {
+            ids.add(device.getCustomer().getId());
+        }
+        if (device.getAssignedCustomers() != null) {
+            device.getAssignedCustomers().stream().sorted().forEach(assigned -> {
+                UUID id = Caller.toUuid(assigned);
+                // Rule 3 compares text, so only an id in its usual lower-case form grants access.
+                if (id != null && id.toString().equals(assigned)) {
+                    ids.add(id);
+                }
+            });
+        }
+        return ids;
     }
 
     private String extractClaim(Authentication authentication, String claimKey) {

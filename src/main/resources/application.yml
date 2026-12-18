@@ -24,6 +24,18 @@ spring:
   jackson:
     default-property-inclusion: non_null
 
+  # Only used to delete the hardware id entries that data-ingestion keeps in
+  # Redis when a mapping changes. The password comes from
+  # SPRING_DATA_REDIS_PASSWORD. Without Redis every change still succeeds.
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: ${REDIS_TIMEOUT:1s}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:1s}
+      repositories:
+        enabled: false
+
 
 jwt:
   secret: "Vlo2vcFdiXGgWqZLEpLw6kk99sH8/4odgC2XgZV0IbA="
@@ -31,6 +43,25 @@ jwt:
 internal:
   api:
     key: "sk_internal_9f8d7c6b5a4e3d2c1b0a9f8e7d6c5b4a"
+
+# Camera onboarding and the internal camera reads. Both values or neither;
+# without them these endpoints answer 503. See README.md.
+camera:
+  streaming:
+    token-key: ${CAMERA_TOKEN_KEY:}
+    service-token: ${DMS_INTERNAL_TOKEN:}
+
+# Redis is optional for this service, so it does not decide the health.
+management:
+  health:
+    redis:
+      enabled: false
+
+# At DEBUG this logger writes whole requests with headers and body, so it keeps
+# its own level when the level of org.apache is lowered.
+logging:
+  level:
+    org.apache.coyote.http11.Http11InputBuffer: INFO
 
 # Common Eureka Client
 eureka:

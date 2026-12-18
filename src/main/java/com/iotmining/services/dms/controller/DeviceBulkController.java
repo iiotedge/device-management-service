@@ -5,15 +5,16 @@ import com.iotmining.common.data.devices.DeviceState;
 import com.iotmining.services.dms.dto.bulk.BulkDeviceItem;
 import com.iotmining.services.dms.dto.bulk.BulkOperationResponse;
 import com.iotmining.services.dms.model.Device;
+import com.iotmining.services.dms.security.Caller;
 import com.iotmining.services.dms.services.DeviceBulkService;
 import com.iotmining.services.dms.services.DeviceService;
 import com.iotmining.services.dms.utils.CsvUtil;
-import com.iotmining.services.dms.utils.TokenUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -23,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -130,8 +132,10 @@ public class DeviceBulkController {
     // =====================================================================
     @PostMapping("/bulk-delete")
     @PreAuthorize("hasRole('ROLE_SUPER_ADMIN') or hasRole('ROLE_TENANT_ADMIN')")
-    public ResponseEntity<BulkOperationResponse> bulkDelete(@RequestBody List<UUID> deviceIds) {
-        return ResponseEntity.ok(bulkService.bulkDelete(deviceIds));
+    public ResponseEntity<BulkOperationResponse> bulkDelete(
+            @RequestBody List<UUID> deviceIds,
+            Authentication authentication) {
+        return ResponseEntity.ok(bulkService.bulkDelete(deviceIds, Caller.of(authentication)));
     }
 
     // =====================================================================
@@ -141,16 +145,20 @@ public class DeviceBulkController {
     @PreAuthorize("hasRole('ROLE_SUPER_ADMIN') or hasRole('ROLE_TENANT_ADMIN')")
     public ResponseEntity<BulkOperationResponse> bulkState(
             @RequestParam(name = "state") DeviceState state,
-            @RequestBody List<UUID> deviceIds) {
-        return ResponseEntity.ok(bulkService.bulkUpdateState(deviceIds, state));
+            @RequestBody List<UUID> deviceIds,
+            Authentication authentication) {
+        return ResponseEntity.ok(bulkService.bulkUpdateState(deviceIds, state, Caller.of(authentication)));
     }
 
+    // Same rule as PUT /{id}: another tenant gets 404, a missing role 403.
     @PutMapping("/{id}/state")
-    @PreAuthorize("@deviceSecurity.canAccessDevice(authentication, #id)")
+    @PreAuthorize("@deviceSecurity.requireOwner(authentication, #id) " +
+            "and hasAnyRole('ADMIN', 'MANAGER', 'SUPER_ADMIN')")
     public ResponseEntity<Device> updateState(
             @PathVariable("id") UUID id,
-            @RequestParam(name = "state") DeviceState state) {
-        Device updated = deviceService.updateDeviceState(id, state);
+            @RequestParam(name = "state") DeviceState state,
+            Authentication authentication) {
+        Device updated = deviceService.updateDeviceState(id, state, Caller.of(authentication));
         return updated != null ? ResponseEntity.ok(updated) : ResponseEntity.notFound().build();
     }
 
@@ -161,19 +169,17 @@ public class DeviceBulkController {
     // =====================================================================
     @PostMapping("/{id}/credentials/rotate")
     @PreAuthorize("hasRole('ROLE_SUPER_ADMIN') or " +
-            "(hasRole('ROLE_TENANT_ADMIN') and @deviceSecurity.canAccessDevice(authentication, #id))")
-    public ResponseEntity<Map<String, String>> rotateCredentials(@PathVariable("id") UUID id) {
-        Device device = deviceService.getDeviceById(id);
-        if (device == null) {
+            "(hasRole('ROLE_TENANT_ADMIN') and @deviceSecurity.requireOwner(authentication, #id))")
+    public ResponseEntity<Map<String, String>> rotateCredentials(@PathVariable("id") UUID id,
+                                                                 Authentication authentication) {
+        Optional<String> newToken = deviceService.rotateToken(id, Caller.of(authentication));
+        if (newToken.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
-        String newToken = TokenUtil.generateDeviceToken(16);
-        device.setAccessToken(newToken);
-        deviceService.saveDevice(device);
 
         Map<String, String> body = new HashMap<>();
         body.put("deviceId", id.toString());
-        body.put("accessToken", newToken);
+        body.put("accessToken", newToken.get());
         log.info("[Credentials] Rotated access token for device {}", id);
         return ResponseEntity.ok(body);
     }

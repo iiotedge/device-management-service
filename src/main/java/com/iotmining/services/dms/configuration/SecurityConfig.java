@@ -26,17 +26,7 @@ public class SecurityConfig {
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
             ObjectProvider<CorsConfigurationSource> corsConfigurationSource) throws Exception {
 
-        // A consuming profile opts into Spring-managed CORS by defining its own
-        // CorsConfigurationSource bean (see CorsConfig, gated behind @Profile("dev")).
-        // Without one - the default in prod, where Nginx/the gateway already adds
-        // CORS headers for this service's routes - CORS stays disabled here to
-        // avoid duplicate Access-Control-Allow-Origin headers.
-        CorsConfigurationSource corsSource = corsConfigurationSource.getIfAvailable();
-        if (corsSource != null) {
-            http.cors(cors -> cors.configurationSource(corsSource));
-        } else {
-            http.cors(AbstractHttpConfigurer::disable);
-        }
+        configureCors(http, corsConfigurationSource);
 
         http
                 .csrf(AbstractHttpConfigurer::disable)
@@ -49,5 +39,21 @@ public class SecurityConfig {
                 .addFilterBefore(liteJwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
+    }
+
+    static void configureCors(HttpSecurity http,
+            ObjectProvider<CorsConfigurationSource> corsConfigurationSource) throws Exception {
+
+        // A consuming profile opts into Spring-managed CORS by defining its own
+        // CorsConfigurationSource bean (see CorsConfig, gated behind @Profile("dev")).
+        // Without one - the default in prod, where Nginx/the gateway already adds
+        // CORS headers for this service's routes - CORS stays disabled here to
+        // avoid duplicate Access-Control-Allow-Origin headers.
+        CorsConfigurationSource corsSource = corsConfigurationSource.getIfAvailable();
+        if (corsSource != null) {
+            http.cors(cors -> cors.configurationSource(corsSource));
+        } else {
+            http.cors(AbstractHttpConfigurer::disable);
+        }
     }
 }
