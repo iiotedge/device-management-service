@@ -4,16 +4,19 @@ import com.iotmining.services.dms.model.Device;
 import com.iotmining.common.data.devices.DeviceCategory;
 import com.iotmining.common.data.devices.DeviceState;
 import com.iotmining.common.data.devices.DeviceType;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 @Repository
@@ -49,6 +52,18 @@ public interface DeviceRepository extends JpaRepository<Device, UUID>, JpaSpecif
                                     Pageable pageable);
 
     Page<Device> findByTenantIdAndDeviceProfileId(UUID tenantId, UUID deviceProfileId, Pageable pageable);
+
+    /** Reads the device and keeps other changes to it waiting until the transaction ends. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT d FROM Device d WHERE d.deviceId = :deviceId")
+    Optional<Device> findByIdForUpdate(@Param("deviceId") UUID deviceId);
+
+    /**
+     * The same lock, and the tenant as it is in the database now. Reads the row even
+     * if an older copy of the device was already loaded in this transaction.
+     */
+    @Query(value = "SELECT tenant_id FROM devices WHERE device_id = :deviceId FOR UPDATE", nativeQuery = true)
+    Optional<UUID> lockTenantId(@Param("deviceId") UUID deviceId);
 
     // --- BULK / QUERY SUPPORT (additive; used by DeviceBulkService & DeviceQueryService) ---
 

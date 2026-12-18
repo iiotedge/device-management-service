@@ -1,18 +1,23 @@
 package com.iotmining.services.dms.exceptions;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Uniform JSON error responses. Before this, service-layer
@@ -43,6 +48,39 @@ public class GlobalExceptionHandler {
         body.put("message", "Validation failed");
         body.put("fields", fields);
         return ResponseEntity.badRequest().body(body);
+    }
+
+    @ExceptionHandler(DeviceNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> notFound(DeviceNotFoundException e) {
+        return build(HttpStatus.NOT_FOUND, e.getMessage());
+    }
+
+    @ExceptionHandler(DeviceConflictException.class)
+    public ResponseEntity<Map<String, Object>> conflict(DeviceConflictException e) {
+        return build(HttpStatus.CONFLICT, e.getMessage());
+    }
+
+    /** A path that no endpoint has. */
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<Map<String, Object>> noSuchPath(NoResourceFoundException e) {
+        return build(HttpStatus.NOT_FOUND, null);
+    }
+
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<Map<String, Object>> methodNotAllowed(HttpRequestMethodNotSupportedException e) {
+        Map<String, Object> body = base(HttpStatus.METHOD_NOT_ALLOWED);
+        body.put("message", HttpStatus.METHOD_NOT_ALLOWED.getReasonPhrase());
+        ResponseEntity.BodyBuilder answer = ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED);
+        Set<HttpMethod> supported = e.getSupportedHttpMethods();
+        if (supported != null) {
+            answer.allow(supported.toArray(HttpMethod[]::new));
+        }
+        return answer.body(body);
+    }
+
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<Map<String, Object>> accessDenied(AccessDeniedException e) {
+        return build(HttpStatus.FORBIDDEN, e.getMessage());
     }
 
     @ExceptionHandler(SecurityException.class)

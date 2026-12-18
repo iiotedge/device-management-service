@@ -2,6 +2,7 @@ package com.iotmining.services.dms.controller;
 
 import com.iotmining.common.data.devices.DeviceState;
 import com.iotmining.services.dms.model.Device;
+import com.iotmining.services.dms.security.Caller;
 import com.iotmining.services.dms.services.DeviceService;
 import io.jsonwebtoken.Claims;
 import lombok.RequiredArgsConstructor;
@@ -33,9 +34,10 @@ public class DeviceController {
     // =========================================================================
     @PostMapping
     @PreAuthorize("hasRole('ROLE_SUPER_ADMIN') or " +
-            "(hasRole('ROLE_TENANT_ADMIN') and authentication.principal['tenantId'] == #device.tenantId.toString())")
-    public ResponseEntity<Device> addDevice(@RequestBody Device device) {
-        Device savedDevice = deviceService.saveDevice(device);
+            "(hasRole('ROLE_TENANT_ADMIN') and authentication.principal['tenantId'] == #device.tenantId.toString() " +
+            "and @deviceSecurity.requireNewOrOwned(authentication, #device.deviceId))")
+    public ResponseEntity<Device> addDevice(@RequestBody Device device, Authentication authentication) {
+        Device savedDevice = deviceService.saveDevice(device, Caller.of(authentication));
         return new ResponseEntity<>(savedDevice, HttpStatus.CREATED);
     }
 
@@ -97,12 +99,15 @@ public class DeviceController {
 
     // =========================================================================
     // UPDATING
-    // Must have access to the device to update it
+    // An admin or manager of the owning tenant, or a super admin. Ownership is
+    // checked first: another tenant gets 404, a missing role 403.
     // =========================================================================
     @PutMapping("/{id}")
-    @PreAuthorize("@deviceSecurity.canAccessDevice(authentication, #id)")
-    public ResponseEntity<Device> updateDevice(@PathVariable("id") UUID id, @RequestBody Device deviceDetails) {
-        Device updatedDevice = deviceService.updateDevice(id, deviceDetails);
+    @PreAuthorize("@deviceSecurity.requireOwner(authentication, #id) " +
+            "and hasAnyRole('ADMIN', 'MANAGER', 'SUPER_ADMIN')")
+    public ResponseEntity<Device> updateDevice(@PathVariable("id") UUID id, @RequestBody Device deviceDetails,
+                                               Authentication authentication) {
+        Device updatedDevice = deviceService.updateDevice(id, deviceDetails, Caller.of(authentication));
         return updatedDevice != null ?
                 new ResponseEntity<>(updatedDevice, HttpStatus.OK) :
                 new ResponseEntity<>(HttpStatus.NOT_FOUND);
@@ -114,9 +119,9 @@ public class DeviceController {
     // =========================================================================
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('ROLE_SUPER_ADMIN') or " +
-            "(hasRole('ROLE_TENANT_ADMIN') and @deviceSecurity.canAccessDevice(authentication, #id))")
-    public ResponseEntity<Void> deleteDevice(@PathVariable("id") UUID id) {
-        deviceService.deleteDevice(id);
+            "(hasRole('ROLE_TENANT_ADMIN') and @deviceSecurity.requireOwner(authentication, #id))")
+    public ResponseEntity<Void> deleteDevice(@PathVariable("id") UUID id, Authentication authentication) {
+        deviceService.deleteDevice(id, Caller.of(authentication));
         return new ResponseEntity<>(HttpStatus.NO_CONTENT);
     }
 

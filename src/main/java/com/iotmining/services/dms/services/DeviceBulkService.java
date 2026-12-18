@@ -7,9 +7,11 @@ import com.iotmining.common.data.devices.DeviceType;
 import com.iotmining.services.dms.dto.bulk.BulkDeviceItem;
 import com.iotmining.services.dms.dto.bulk.BulkItemResult;
 import com.iotmining.services.dms.dto.bulk.BulkOperationResponse;
+import com.iotmining.services.dms.exceptions.DeviceNotFoundException;
 import com.iotmining.services.dms.model.Device;
 import com.iotmining.services.dms.repository.CustomerRepository;
 import com.iotmining.services.dms.repository.DeviceRepository;
+import com.iotmining.services.dms.security.Caller;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -71,6 +73,7 @@ public class DeviceBulkService {
 
     private BulkItemResult createOne(UUID tenantId, int index, BulkDeviceItem item) {
         String name = item.getDeviceName();
+        Caller owner = new Caller(tenantId, null, false);
         try {
             if (name == null || name.isBlank()) {
                 return failed(index, name, "deviceName is required");
@@ -94,7 +97,7 @@ public class DeviceBulkService {
 
             // Device + optional hardware identity commit or roll back TOGETHER.
             Device saved = transactionTemplate.execute(tx -> {
-                Device persisted = deviceService.saveDevice(device);
+                Device persisted = deviceService.saveDevice(device, owner);
                 if (item.getCustomerId() != null) {
                     persisted.setCustomer(customerRepository.getReferenceById(item.getCustomerId()));
                     persisted = deviceRepository.save(persisted);
@@ -103,7 +106,8 @@ public class DeviceBulkService {
                     identityService.upsertMapping(
                             persisted.getDeviceId(),
                             item.getHardwareId().trim(),
-                            item.getIdentityType());
+                            item.getIdentityType(),
+                            owner);
                 }
                 return persisted;
             });
@@ -115,7 +119,8 @@ public class DeviceBulkService {
                     .build();
 
         } catch (Exception e) {
-            log.warn("[Bulk Create] row {} ('{}') failed: {}", index, name, e.getMessage());
+            // The message can contain the hardware id; it goes back to the caller only.
+            log.warn("[Bulk Create] row {} ('{}') failed: {}", index, name, e.getClass().getSimpleName());
             return failed(index, name, e.getMessage());
         }
     }
@@ -155,7 +160,8 @@ public class DeviceBulkService {
     // BULK DELETE
     // =====================================================================
 
-    public BulkOperationResponse bulkDelete(List<UUID> deviceIds) {
+    /** Deletes the caller's own devices. Others are skipped in the same way as missing ones. */
+    public BulkOperationResponse bulkDelete(List<UUID> deviceIds, Caller caller) {
         if (deviceIds == null || deviceIds.isEmpty()) {
             throw new IllegalArgumentException("Request body must be a non-empty array of device IDs");
         }
@@ -168,17 +174,19 @@ public class DeviceBulkService {
             UUID id = deviceIds.get(i);
             final int index = i;
             try {
-                if (!deviceRepository.existsById(id)) {
-                    results.add(BulkItemResult.builder()
-                            .index(index).deviceId(id)
-                            .status(BulkItemResult.Status.SKIPPED)
-                            .error("Device not found").build());
-                    continue;
-                }
-                transactionTemplate.executeWithoutResult(tx -> deviceService.deleteDevice(id));
-                results.add(BulkItemResult.builder()
-                        .index(index).deviceId(id)
-                        .status(BulkItemResult.Status.DELETED).build());
+                // The owner is checked again once the device is locked for the deletion.
+                boolean deleted = Boolean.TRUE.equals(transactionTemplate.execute(tx -> deviceRepository.findById(id)
+                        .filter(caller::owns)
+                        .map(device -> deviceService.deleteDevice(id, caller))
+                        .orElse(false)));
+                results.add(deleted
+                        ? BulkItemResult.builder()
+                                .index(index).deviceId(id)
+                                .status(BulkItemResult.Status.DELETED).build()
+                        : notFound(index, id));
+            } catch (DeviceNotFoundException e) {
+                // Moved to another tenant since it was checked.
+                results.add(notFound(index, id));
             } catch (Exception e) {
                 log.warn("[Bulk Delete] {} failed: {}", id, e.getMessage());
                 results.add(BulkItemResult.builder()
@@ -194,7 +202,8 @@ public class DeviceBulkService {
     // BULK STATE
     // =====================================================================
 
-    public BulkOperationResponse bulkUpdateState(List<UUID> deviceIds, DeviceState state) {
+    /** Changes the caller's own devices. Others are skipped in the same way as missing ones. */
+    public BulkOperationResponse bulkUpdateState(List<UUID> deviceIds, DeviceState state, Caller caller) {
         if (deviceIds == null || deviceIds.isEmpty()) {
             throw new IllegalArgumentException("Request body must be a non-empty array of device IDs");
         }
@@ -207,17 +216,20 @@ public class DeviceBulkService {
             UUID id = deviceIds.get(i);
             final int index = i;
             try {
-                Device updated = transactionTemplate.execute(tx -> deviceService.updateDeviceState(id, state));
+                Device updated = transactionTemplate.execute(tx -> deviceRepository.findById(id)
+                        .filter(caller::owns)
+                        .map(device -> deviceService.updateDeviceState(id, state, caller))
+                        .orElse(null));
                 if (updated == null) {
-                    results.add(BulkItemResult.builder()
-                            .index(index).deviceId(id)
-                            .status(BulkItemResult.Status.SKIPPED)
-                            .error("Device not found").build());
+                    results.add(notFound(index, id));
                 } else {
                     results.add(BulkItemResult.builder()
                             .index(index).deviceId(id).deviceName(updated.getDeviceName())
                             .status(BulkItemResult.Status.UPDATED).build());
                 }
+            } catch (DeviceNotFoundException e) {
+                // Moved to another tenant since it was checked.
+                results.add(notFound(index, id));
             } catch (Exception e) {
                 results.add(BulkItemResult.builder()
                         .index(index).deviceId(id)
@@ -235,6 +247,14 @@ public class DeviceBulkService {
         if (items.size() > MAX_BATCH_SIZE) {
             throw new IllegalArgumentException("Batch too large: " + items.size() + " (max " + MAX_BATCH_SIZE + ")");
         }
+    }
+
+    /** A missing device, and a device of another tenant, which the caller may not know about. */
+    private static BulkItemResult notFound(int index, UUID deviceId) {
+        return BulkItemResult.builder()
+                .index(index).deviceId(deviceId)
+                .status(BulkItemResult.Status.SKIPPED)
+                .error("Device not found").build();
     }
 
     private static BulkItemResult failed(int index, String name, String reason) {

@@ -1,0 +1,18 @@
+{
+  "deviceId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+  "tenantId": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "groupId": "site-1",
+  "nodeId": "gate-1",
+  "firmwareId": "cam-0042",
+  "commandTokenEnc": "v1:oKGio6Slpqeoqaqrg2AdQDWnZ5IBBOq2dRvtqh_HPH6_h3OU882VLL2h-AkfAAHJ3n3M",
+  "subStream": true,
+  "lanWhep": {
+    "host": "camera-1.local",
+    "port": 8889,
+    "paths": {
+      "main": "live",
+      "sub": "sub"
+    }
+  },
+  "updatedAt": 1797511737000
+}

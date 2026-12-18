@@ -5,17 +5,23 @@ import com.iotmining.common.data.devices.DeviceCategory;
 import com.iotmining.common.data.devices.DeviceState;
 import com.iotmining.common.data.devices.DeviceType;
 import com.iotmining.services.dms.client.DeviceProfileClient;
+import com.iotmining.services.dms.exceptions.DeviceConflictException;
+import com.iotmining.services.dms.exceptions.DeviceNotFoundException;
 import com.iotmining.services.dms.model.Customer;
 import com.iotmining.services.dms.model.Device;
+import com.iotmining.services.dms.repository.CameraStreamingRepository;
 import com.iotmining.services.dms.repository.CustomerRepository;
 import com.iotmining.services.dms.repository.DeviceRepository;
+import com.iotmining.services.dms.security.Caller;
 import com.iotmining.services.dms.utils.TokenUtil;
 import feign.FeignException;
+import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -31,12 +37,21 @@ public class DeviceService {
     private final DeviceRepository deviceRepository;
     private final CustomerRepository customerRepository;
     private final DeviceIdentityService identityService;
+    private final CameraStreamingRepository cameraRepository;
+    private final HardwareIdCache ingestionCache;
+    private final EntityManager entityManager;
 
     // Inject the Feign Client instead of RestTemplate
     private final DeviceProfileClient deviceProfileClient;
 
+    /**
+     * Creates a device, or replaces an existing one with the same id. Replacing is
+     * a change like any other: only for the device's own tenant or a super admin,
+     * checked once the device is locked. Another tenant's device is refused as
+     * missing.
+     */
     @Transactional
-    public Device saveDevice(Device device) {
+    public Device saveDevice(Device device, Caller caller) {
         validateDeviceTypeForCategory(device.getCategory(), device.getDeviceType());
 
         if (device.getDeviceProfileId() != null) {
@@ -48,17 +63,78 @@ public class DeviceService {
         if (device.getAccessToken() == null || device.getAccessToken().isEmpty()) {
             device.setAccessToken(TokenUtil.generateDeviceToken(16));
         }
+        if (device.getDeviceId() != null) {
+            followTenantChange(device, caller);
+        }
 
         return deviceRepository.save(device);
+    }
+
+    /**
+     * Saving an existing device with another tenant moves it, and its hardware
+     * mappings move along in the same transaction. Only a super admin moves a
+     * device. A device with streaming settings stays: they were made for its
+     * current tenant and are ended first.
+     */
+    private void followTenantChange(Device device, Caller caller) {
+        UUID deviceId = device.getDeviceId();
+        UUID newTenant = device.getTenantId();
+        // Empty for a new device with a chosen id.
+        lockTenant(deviceId, caller)
+                .filter(current -> !current.equals(newTenant))
+                .ifPresent(current -> {
+                    if (!caller.superAdmin()) {
+                        log.warn("[Device] move refused, not a super admin: user={} device={}", caller.userId(), deviceId);
+                        throw new AccessDeniedException("Only a super admin can move a device to another tenant");
+                    }
+                    if (cameraRepository.existsById(deviceId)) {
+                        log.warn("[Device] move refused, the device has streaming settings: device={} from={} to={}",
+                                deviceId, current, newTenant);
+                        throw new DeviceConflictException(
+                                "The device has streaming settings. End streaming before moving it to another tenant.");
+                    }
+                    identityService.changeTenant(deviceId, newTenant);
+                    ingestionCache.evictDeviceAfterCommit(deviceId);
+                    log.info("[Device] moved: device={} from={} to={}", deviceId, current, newTenant);
+                });
     }
 
     public Device getDeviceById(UUID deviceId) {
         return deviceRepository.findById(deviceId).orElse(null);
     }
 
+    /**
+     * Locks the device for a change by the caller and returns its tenant as it is
+     * in the database now. Empty if it does not exist. Another tenant's device is
+     * refused as missing: it may have moved since the caller was checked.
+     */
+    private Optional<UUID> lockTenant(UUID deviceId, Caller caller) {
+        Optional<UUID> tenantId = deviceRepository.lockTenantId(deviceId);
+        if (tenantId.isPresent() && !caller.ownsTenant(tenantId.get())) {
+            log.warn("[Device] change refused, not the owner: user={} device={}", caller.userId(), deviceId);
+            throw new DeviceNotFoundException();
+        }
+        return tenantId;
+    }
+
+    /**
+     * Locks the device for a change by the caller and reads it as it is in the
+     * database now. Empty if it no longer exists; another tenant's device is
+     * refused as missing, see {@link #lockTenant}.
+     */
+    private Optional<Device> lockForChange(UUID deviceId, Caller caller) {
+        if (lockTenant(deviceId, caller).isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<Device> device = deviceRepository.findById(deviceId);
+        // A copy loaded earlier in the request may be older than the row.
+        device.ifPresent(entityManager::refresh);
+        return device;
+    }
+
     @Transactional
-    public Device updateDevice(UUID deviceId, Device deviceDetails) {
-        Device device = getDeviceById(deviceId);
+    public Device updateDevice(UUID deviceId, Device deviceDetails, Caller caller) {
+        Device device = lockForChange(deviceId, caller).orElse(null);
         if (device == null) return null;
 
         validateDeviceTypeForCategory(deviceDetails.getCategory(), deviceDetails.getDeviceType());
@@ -80,8 +156,8 @@ public class DeviceService {
     }
 
     @Transactional
-    public Device updateDeviceState(UUID deviceId, DeviceState newState) {
-        Device device = getDeviceById(deviceId);
+    public Device updateDeviceState(UUID deviceId, DeviceState newState, Caller caller) {
+        Device device = lockForChange(deviceId, caller).orElse(null);
         if (device != null) {
             device.setState(newState);
             return deviceRepository.save(device);
@@ -89,13 +165,40 @@ public class DeviceService {
         return null;
     }
 
+    /**
+     * Gives the device a new access token and changes nothing else.
+     *
+     * @return the new token; empty if the device does not exist
+     */
     @Transactional
-    public void deleteDevice(UUID deviceId) {
+    public Optional<String> rotateToken(UUID deviceId, Caller caller) {
+        return lockForChange(deviceId, caller).map(device -> {
+            device.setAccessToken(TokenUtil.generateDeviceToken(16));
+            return deviceRepository.save(device).getAccessToken();
+        });
+    }
+
+    /**
+     * Deletes the device with its hardware mappings and streaming settings.
+     *
+     * @return false if the device does not exist
+     */
+    @Transactional
+    public boolean deleteDevice(UUID deviceId, Caller caller) {
+        // Changes to a camera lock its device first. Taking the same lock here makes
+        // a simultaneous change and deletion run one after the other.
+        if (lockForChange(deviceId, caller).isEmpty()) {
+            return false;
+        }
+
         // Remove hardware-identity mappings first: they hold an FK to the device
         // (delete would otherwise fail) and would keep routing telemetry to a
         // deleted device via the ingestion cache.
         identityService.deleteAllMappingsForDevice(deviceId);
+        cameraRepository.deleteByDeviceId(deviceId);
+        ingestionCache.evictDeviceAfterCommit(deviceId);
         deviceRepository.deleteById(deviceId);
+        return true;
     }
 
     public Page<Device> getDevices(UUID tenantId, Pageable pageable) {
@@ -195,11 +298,24 @@ public class DeviceService {
     // ASSIGNMENT LOGIC
     // =========================================================================================
 
+    /**
+     * Locks the device for a change of its owner or sharing and reads it as it is
+     * in the database now: a move to another tenant either finished before, or
+     * waits until this change is done.
+     */
+    private Device lockForAssignment(UUID deviceId, UUID currentTenantId) {
+        UUID tenantId = deviceRepository.lockTenantId(deviceId)
+                .orElseThrow(() -> new IllegalArgumentException("Device not found"));
+        if (!tenantId.equals(currentTenantId)) throw new SecurityException("Unauthorized");
+        Device device = deviceRepository.findById(deviceId)
+                .orElseThrow(() -> new IllegalArgumentException("Device not found"));
+        entityManager.refresh(device);
+        return device;
+    }
+
     @Transactional
     public Device assignPrimaryOwner(UUID deviceId, UUID customerId, UUID currentTenantId) {
-        Device device = getDeviceById(deviceId);
-        if (device == null) throw new IllegalArgumentException("Device not found");
-        if (!device.getTenantId().equals(currentTenantId)) throw new SecurityException("Unauthorized");
+        Device device = lockForAssignment(deviceId, currentTenantId);
 
         Customer customerProxy = customerRepository.getReferenceById(customerId);
         device.setCustomer(customerProxy);
@@ -208,9 +324,7 @@ public class DeviceService {
 
     @Transactional
     public Device addSharedCustomer(UUID deviceId, String assignedId, UUID currentTenantId) {
-        Device device = getDeviceById(deviceId);
-        if (device == null) throw new IllegalArgumentException("Device not found");
-        if (!device.getTenantId().equals(currentTenantId)) throw new SecurityException("Unauthorized");
+        Device device = lockForAssignment(deviceId, currentTenantId);
 
         device.getAssignedCustomers().add(assignedId);
         return deviceRepository.save(device);
@@ -218,9 +332,7 @@ public class DeviceService {
 
     @Transactional
     public Device removeSharedCustomer(UUID deviceId, String assignedId, UUID currentTenantId) {
-        Device device = getDeviceById(deviceId);
-        if (device == null) throw new IllegalArgumentException("Device not found");
-        if (!device.getTenantId().equals(currentTenantId)) throw new SecurityException("Unauthorized");
+        Device device = lockForAssignment(deviceId, currentTenantId);
 
         device.getAssignedCustomers().remove(assignedId);
         return deviceRepository.save(device);
